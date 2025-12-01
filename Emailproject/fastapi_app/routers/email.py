@@ -5,7 +5,9 @@ from django.core.files.base import ContentFile
 from django_backend.models import Email, Attachment
 from fastapi_app.schemas.email_schemas import EmailCreate, EmailReply, EmailUpdate
 from fastapi_app.dependencies.auth import get_current_user  
-from fastapi_app.schemas.email_schemas import EmailForward
+from fastapi_app.schemas.email_schemas import EmailForward, EmailDraft
+from django.utils import timezone
+
 
 
 router = APIRouter()
@@ -28,7 +30,7 @@ def get_attachments(email_obj):
 
 
 # SEND A EMAIL
-@router.post("/send")
+@router.post("/compose")
 def send_email(
     receiver_email: str = Form(...),
     subject: str = Form(...),
@@ -136,7 +138,7 @@ def sent(current_user: User = Depends(get_current_user)):
 
 
 # FULL THREAD VIEW
-@router.get("/thread/{email_id}")
+@router.get("/thread/mail")
 def email_thread(
     email_id: int,
     current_user: User = Depends(get_current_user)
@@ -162,7 +164,7 @@ def email_thread(
     ]
     
    # DELETE EMAIL (Soft Delete) 
-@router.delete("/{email_id}", status_code=204)
+@router.delete("/Delete", status_code=204)
 def delete_email(email_id: int, current_user: User = Depends(get_current_user)):
     try:
         email_obj = Email.objects.get(id=email_id)
@@ -181,10 +183,10 @@ def delete_email(email_id: int, current_user: User = Depends(get_current_user)):
     return None    
 
 # UPDATE FLAGS (Important/Favorite)
-@router.patch("/{email_id}")
-def update_email_flags(
-    email_id: int, 
-    data: EmailUpdate, 
+@router.patch("/important")
+def update_email_important(
+    email_id: int,
+    is_important: bool,
     current_user: User = Depends(get_current_user)
 ):
     try:
@@ -192,18 +194,42 @@ def update_email_flags(
     except Email.DoesNotExist:
         raise HTTPException(status_code=404, detail="Email not found")
 
-    # Logic: Only the RECEIVER can flag emails in their inbox
+    # Only receiver can mark important
     if current_user != email_obj.receiver:
-        raise HTTPException(status_code=403, detail="You can only flag emails in your inbox")
+        raise HTTPException(status_code=403, detail="You can only update flags in your inbox")
 
-    # Update fields if provided
-    if data.is_important is not None:
-        email_obj.is_important = data.is_important
-    if data.is_favorite is not None:
-        email_obj.is_favorite = data.is_favorite
-    
+    email_obj.is_important = is_important
     email_obj.save()
-    return {"message": "Email updated", "is_important": email_obj.is_important, "is_favorite": email_obj.is_favorite}
+
+    return {
+        "message": "Important flag updated",
+        "is_important": email_obj.is_important
+    }
+
+@router.patch("/starred")
+def update_email_favorite(
+    email_id: int,
+    is_favorite: bool,
+    current_user: User = Depends(get_current_user)
+):
+    try:
+        email_obj = Email.objects.get(id=email_id)
+    except Email.DoesNotExist:
+        raise HTTPException(status_code=404, detail="Email not found")
+
+    # Only receiver can mark favorite
+    if current_user != email_obj.receiver:
+        raise HTTPException(status_code=403, detail="You can only update flags in your inbox")
+
+    email_obj.is_favorite = is_favorite
+    email_obj.save()
+
+    return {
+        "message": "Favorite flag updated",
+        "is_favorite": email_obj.is_favorite
+    }
+
+
 
 @router.post("/forward")
 def forward_email(
@@ -247,3 +273,89 @@ def forward_email(
             email=forwarded,
             file=attach.file
         )
+
+@router.get("/drafts")
+def get_drafts(current_user: User = Depends(get_current_user)):
+    drafts = Email.objects.filter(
+        sender=current_user,
+        is_draft=True,
+        is_deleted_by_sender=False
+    ).order_by("-created_at")
+
+    return [
+        {
+            "id": d.id,
+            "subject": d.subject or "(no subject)",
+            "to": d.receiver.email if d.receiver else None,
+            "body_preview": d.body[:80] + ("..." if len(d.body) > 80 else ""),
+            "attachments": get_attachments(d),
+            "date": d.created_at,
+            "status": "draft"
+        }
+        for d in drafts
+    ]
+
+@router.patch("/move to trash")
+def move_to_trash(email_id: int, current_user: User = Depends(get_current_user)):
+    try:
+        email_obj = Email.objects.get(id=email_id)
+    except Email.DoesNotExist:
+        raise HTTPException(status_code=404, detail="Email not found")
+
+    # Only sender or receiver can trash the email
+    if current_user not in [email_obj.sender, email_obj.receiver]:
+        raise HTTPException(status_code=403, detail="You cannot delete this email")
+
+    email_obj.is_deleted = True
+    email_obj.deleted_at = timezone.now()
+    email_obj.save()
+
+    return {"message": "Email moved to trash"}
+
+@router.get("/trash list")
+def trash_list(current_user: User = Depends(get_current_user)):
+    emails = Email.objects.filter(
+        is_deleted=True
+    ).filter(
+        sender=current_user
+    ) | Email.objects.filter(
+        is_deleted=True,
+        receiver=current_user
+    )
+
+    # Auto-delete 30-day expired mails
+    for e in emails:
+        e.auto_delete_expired()
+
+    emails = emails.filter(is_deleted=True)  # refresh after auto delete
+
+    return [
+        {
+            "id": e.id,
+            "from": e.sender.email,
+            "to": e.receiver.email,
+            "subject": e.subject,
+            "body": e.body,
+            "trashed_on": e.deleted_at,
+        }
+        for e in emails
+    ]
+
+@router.patch("/restore trash")
+def restore_email(email_id: int, current_user: User = Depends(get_current_user)):
+    try:
+        email_obj = Email.objects.get(id=email_id)
+    except Email.DoesNotExist:
+        raise HTTPException(status_code=404, detail="Email not found")
+
+    if current_user not in [email_obj.sender, email_obj.receiver]:
+        raise HTTPException(status_code=403, detail="Not allowed")
+
+    if not email_obj.is_deleted:
+        return {"message": "Email is not in trash"}
+
+    email_obj.is_deleted = False
+    email_obj.deleted_at = None
+    email_obj.save()
+
+    return {"message": "Email restored successfully"}

@@ -25,3 +25,8 @@ class EmailForward(BaseModel):
             }
         }
     }
+
+class EmailDraft(BaseModel):
+    subject: str
+    body: str
+    receiver_email: str | None = None
